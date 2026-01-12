@@ -66,6 +66,8 @@ import System.Environment (lookupEnv)
 import Data.List.Extra (intercalate, isSuffixOf, replace, splitOn,groupBy)
 import System.Directory (createDirectoryIfMissing)
 
+import qualified Data.Text.Encoding as TE
+
 plugin :: Plugin
 plugin =
     defaultPlugin
@@ -110,13 +112,20 @@ collectTypesTC opts modSummary tcg = do
                                         ) (typeEnvElts typeEnv)
                 -- hm <- takeMVar cachedTypes
                 -- putMVar cachedTypes $ (foldl' (\hm (name,ty) -> HM.insert (Key.fromText $ T.pack $ showSDocUnsafe $ ppr name) ty hm) hm (concat servantAPIs))
+                createDirectoryIfMissing True path
+                -- DBS.writeFile ("logs.api-spec-log.json") ( TE.encodeUtf8 (T.concat logs))
                 parsedEndpoints <-  processServantApis $ concat servantAPIs
-                -- createDirectoryIfMissing True path
-                -- DBS.writeFile (modulePath <> ".api-spec.json") (DBS.toStrict $ encode $ parsedEndpoints)
+                DBS.writeFile (modulePath <> ".api-spec.json") (DBS.toStrict $ encode $ parsedEndpoints)
                 sendViaUnixSocket prefixPath (T.pack $ "/" <> modulePath <> ".module_apis.json") (decodeUtf8 $ (DBS.toStrict $ encode $ parsedEndpoints))
     return tcg
 
 mergeEndpoints x = x
+
+logs :: [T.Text]
+logs = []
+
+appendToLogs :: T.Text -> [T.Text] -> [T.Text]
+appendToLogs x y = x:y
 
 isServantAPI :: Type -> Bool
 isServantAPI ty = go ty
@@ -165,6 +174,7 @@ data Endpoint = Endpoint
     , responseBody :: Maybe String
     , requestBody  :: Maybe String
     , requestContentType  :: Maybe String
+    , responseHeaders :: [String]
     } deriving (Generic,Show)
 
 deriving instance ToJSON Endpoint
@@ -183,7 +193,7 @@ mergeAllURLOptions list =
     let (headers,queryParams,verbs,captures,reqBodyList,contentTypeList) = processList list
     in concatMap (\x ->
         case x of
-            (Verb method status responseType responseBody) -> [(Endpoint method captures queryParams headers status responseType responseBody (if null $ concat reqBodyList then Nothing else Just $ concat reqBodyList) (if null $ concat contentTypeList then Nothing else Just $ concat contentTypeList))]
+            (Verb method status responseType responseBody responseHeaders) -> [(Endpoint method captures queryParams headers status responseType responseBody (if null $ concat reqBodyList then Nothing else Just $ concat reqBodyList) (if null $ concat contentTypeList then Nothing else Just $ concat contentTypeList) responseHeaders)]
             _ -> mempty
     ) verbs
     where
@@ -192,7 +202,7 @@ mergeAllURLOptions list =
                 case x of
                     (QueryParam p) -> (rh,qp <> [p],verb,capture,reqBodyList,contentTypeList)
                     (Header p) -> (rh <> [p], qp,verb,capture,reqBodyList,contentTypeList)
-                    (Verb method status responseType responseBody) -> (rh,qp,verb <> [x],capture,reqBodyList,contentTypeList)
+                    (Verb method status responseType responseBody responseHeaders) -> (rh,qp,verb <> [x],capture,reqBodyList,contentTypeList)
                     (ReqBody contentType reqBody) -> (rh,qp,verb,capture,(reqBodyList <> [reqBody]),contentTypeList <> [contentType])
                     (Group "" l)  ->
                         let (a,b,c,cc,reqBodyL,contentTypeL) = processList l
@@ -206,23 +216,23 @@ mergeAllURLOptions list =
                 ) ([],[],[],([] :: [String]),[],[]) list
 
 parseApiDefinition :: ApiComponent -> IO [Endpoint]
-parseApiDefinition (Path p) = pure [Endpoint mempty [p] [] mempty "" Nothing Nothing Nothing Nothing]
-parseApiDefinition (Verb method status responseType _) = pure [Endpoint (method) [] [] mempty status (responseType) Nothing Nothing Nothing]
-parseApiDefinition (Group p []) = pure [Endpoint mempty [p] [] mempty mempty Nothing Nothing Nothing Nothing]
-parseApiDefinition (Group "" [(Verb method status responseType responseBody)]) = pure [Endpoint (method) [] [] mempty status (responseType) responseBody Nothing Nothing]
-parseApiDefinition (Group "" [(ReqBody contentType reqBody),(Verb method status responseType responseBody)]) = pure [Endpoint (method) [] [] mempty status (responseType) responseBody (Just reqBody) (Just contentType)]
+parseApiDefinition (Path p) = pure [Endpoint mempty [p] [] mempty "" Nothing Nothing Nothing Nothing []]
+parseApiDefinition (Verb method status responseType _ responseHeaders) = pure [Endpoint (method) [] [] mempty status (responseType) Nothing Nothing Nothing responseHeaders]
+parseApiDefinition (Group p []) = pure [Endpoint mempty [p] [] mempty mempty Nothing Nothing Nothing Nothing []]
+parseApiDefinition (Group "" [(Verb method status responseType responseBody responseHeaders)]) = pure [Endpoint (method) [] [] mempty status (responseType) responseBody Nothing Nothing responseHeaders]
+parseApiDefinition (Group "" [(ReqBody contentType reqBody),(Verb method status responseType responseBody responseHeaders)]) = pure [Endpoint (method) [] [] mempty status (responseType) responseBody (Just reqBody) (Just contentType) responseHeaders]
 -- parseApiDefinition (Group "" [(Verb method status responseType responseBody)]) = pure [Endpoint (method) [] [] mempty status (responseType) responseBody]
 parseApiDefinition (Group "" (x:xs)) = do
     pure $ mergeAllURLOptions (x:xs)
-parseApiDefinition (Group p [(ReqBody contentType reqBody),(Verb method status responseType responseBody)]) = pure [Endpoint (method) [p] [] mempty status (responseType) responseBody (Just reqBody) (Just contentType)]
-parseApiDefinition (Group p [(Verb method status responseType responseBody)]) = pure [Endpoint (method) [p] [] mempty status (responseType) responseBody Nothing Nothing]
+parseApiDefinition (Group p [(ReqBody contentType reqBody),(Verb method status responseType responseBody responseHeaders)]) = pure [Endpoint (method) [p] [] mempty status (responseType) responseBody (Just reqBody) (Just contentType) responseHeaders]
+parseApiDefinition (Group p [(Verb method status responseType responseBody responseHeaders)]) = pure [Endpoint (method) [p] [] mempty status (responseType) responseBody Nothing Nothing responseHeaders]
 parseApiDefinition x@(Group p comps) = do
     endpointsList <- mapM parseApiDefinition comps
     let filteredList = concat $ filter (not . null) endpointsList
     case filteredList of
         [] -> do
-            pure [Endpoint mempty [p] [] mempty mempty Nothing Nothing Nothing Nothing]
-        [(endpoint)] -> pure [(\(Endpoint method path qp h rs rt rb reqBody contentType) -> Endpoint method ([p] <> path) qp h rs rt rb reqBody contentType) endpoint]
+            pure [Endpoint mempty [p] [] mempty mempty Nothing Nothing Nothing Nothing []]
+        [(endpoint)] -> pure [(\(Endpoint method path qp h rs rt rb reqBody contentType responseHeaders) -> Endpoint method ([p] <> path) qp h rs rt rb reqBody contentType responseHeaders) endpoint]
         _ -> pure $ (map (\endpoint -> endpoint { path' = [p] <> (path' endpoint) })) filteredList
 parseApiDefinition (Alternative comps) = concat <$> mapM parseApiDefinition comps
 parseApiDefinition _ = pure []
@@ -269,7 +279,7 @@ data ApiComponent
   | Header String
   | AddArgs String
   | ReqBody String String
-  | Verb String String (Maybe String) (Maybe String)
+  | Verb String String (Maybe String) (Maybe String) [String]
   | Group String [ApiComponent]
   | Alternative [ApiComponent]
   | Tag String
@@ -295,6 +305,60 @@ tailMaybe (x:xs) = Just xs
 --         _ -> pure $ Just $ ResponseType mempty mempty rawStr
 
 -- extractRequestTypeToLink x@(TyConApp tyCon args) raw = pure $ Just $ RequestType [showSDocUnsafe $ ppr x] (raw)
+
+logStep :: String -> IO ()
+logStep msg =
+  DBS.appendFile "logs.api-spec-log.json" (TE.encodeUtf8 $ T.pack (msg ++ "\n"))
+
+-- parseHeaders :: Type -> IO (Maybe [Type])
+-- parseHeaders ty = do
+--   logStep $ "parsePromotedList: ty = " ++ showSDocUnsafe (ppr ty)
+
+--   case splitTyConApp_maybe ty of
+
+--     -- 1. Promoted CONS:  x ': xs
+--     -- New GHC representation includes a KIND argument first:
+--     --
+--     --   TyConApp ":" [ kind , head , tail ]
+--     --
+--     Just (tc, [_, x, xs])
+--       | getOccString (tyConName tc) == ":" -> do
+--             logStep "Matched promoted CONS (with kind arg)"
+--             rest <- parseHeaders xs
+--             case rest of
+--               Just rs -> pure (Just (x : rs))
+--               Nothing -> pure Nothing
+
+--     -- 2. Promoted NIL: '[]  
+--     Just (tc, [kind])
+--       | getOccString (tyConName tc) == "[]" -> do
+--             logStep "Matched promoted NIL (with kind arg)"
+--             pure (Just [])
+
+--     -- 3. Sugared list: '[a,b,c]
+--     --
+--     -- GHC prints: TyConApp "[]" [k, a, b, c]
+--     --
+--     Just (tc, (_kind : elems))
+--       | getOccString (tyConName tc) == "[]" -> do
+--             logStep "Matched promoted list sugar '[a,b,c]"
+--             pure (Just elems)
+
+--     _ -> do
+--       logStep "Not a promoted list constructor"
+--       pure Nothing
+
+parseHeaders :: Type -> Maybe [Type]
+parseHeaders = go
+  where
+    go (TyConApp tc (_k:elems))
+      | occ tc == "[]" = Just (drop 1 elems)
+    go (TyConApp tc [_k,x,xs])
+      | occ tc == ":"  = (x:) <$> go xs
+    go (TyConApp tc [_k])
+      | occ tc == "[]" = Just []
+    go _               = Nothing
+    occ = getOccString . tyConName
 
 parseApiType :: Type -> IO (Maybe ApiComponent)
 parseApiType ty = do
@@ -342,9 +406,50 @@ parseApiType ty = do
                         then pure Nothing
                         else pure $ Just $ Group "" $ catMaybes res
                 "Verb" -> do
+                    let l1 = []
+                    (respHeaders, respBody) <- 
+                        case args of
+                            [_,_,_,_,responseType] -> do
+                                case splitTyConApp_maybe responseType of
+                                    Nothing -> pure $ ([], showSDocUnsafe $ ppr responseType)
+                                    Just (tyCon1', args1') -> do
+                                        let tyConName1' = getOccString (tyConName tyCon1')
+                                        case tyConName1' of
+                                            "Headers" -> 
+                                                case args1' of
+                                                    [respHeaders, responseBodyType] -> do
+                                                        let hd = parseHeaders respHeaders
+                                                        logStep $ "RAW TYPE = " ++ showSDocUnsafe (ppr respHeaders)
+                                                        case splitTyConApp_maybe respHeaders of
+                                                            Nothing -> 
+                                                                logStep "splitTyConApp_maybe: Nothing"
+
+                                                            Just (tc11, args11) -> do
+                                                                let occ = getOccString (tyConName tc11)
+
+                                                                -- extract module name correctly
+                                                                let m      = nameModule (tyConName tc11)   -- Module
+                                                                let modNm  = moduleName m                -- ModuleName
+                                                                let modStr = moduleNameString modNm      -- String
+
+                                                                logStep $ "tyConName = " ++ occ
+                                                                logStep $ "module    = " ++ modStr
+                                                                logStep $ "args      = " ++ show (map (showSDocUnsafe . ppr) args11)
+                                                        -- let hd = parsePromotedList respHeaders
+                                                        let headerList = 
+                                                                case hd of
+                                                                    Just hl -> map (showSDocUnsafe . ppr) hl
+                                                                    Nothing -> []
+                                                        DBS.appendFile ("logs.api-spec-log.json") ( TE.encodeUtf8 (T.pack (show $ length headerList)))
+                                                        DBS.appendFile ("logs.api-spec-log.json") ( TE.encodeUtf8 (T.intercalate ";" (map T.pack headerList)))
+                                                        DBS.appendFile ("logs.api-spec-log.json") ( TE.encodeUtf8 $ T.pack $ showSDocUnsafe $ ppr respHeaders)
+                                                        pure $ (headerList, showSDocUnsafe $ ppr responseBodyType)
+                                                    _ -> pure $ ([], showSDocUnsafe $ ppr responseType)
+                                            _ -> pure $ ([], showSDocUnsafe $ ppr responseType)
+                            respType -> pure $ ([], showSDocUnsafe $ ppr respType)
                     res <- mapM (\x -> pure $ (showSDocUnsafe $ ppr x)) args
                     case res of
-                        ["StdMethod",method,statusCode,encodeType,responseTypeName] -> pure $ Just $ Verb method statusCode (Just encodeType) (Just $ showSDocUnsafe $ ppr $ last $ args)
+                        ["StdMethod",method,statusCode,encodeType,responseTypeName] -> pure $ Just $ Verb method statusCode (Just encodeType) (Just $ respBody) respHeaders
                         _ -> pure Nothing
                 "ReqBody'" -> do
                     res <- mapM (\x -> pure $ (showSDocUnsafe $ ppr x)) args
