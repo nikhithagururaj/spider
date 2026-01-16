@@ -306,48 +306,6 @@ tailMaybe (x:xs) = Just xs
 
 -- extractRequestTypeToLink x@(TyConApp tyCon args) raw = pure $ Just $ RequestType [showSDocUnsafe $ ppr x] (raw)
 
-logStep :: String -> IO ()
-logStep msg =
-  DBS.appendFile "logs.api-spec-log.json" (TE.encodeUtf8 $ T.pack (msg ++ "\n"))
-
--- parseHeaders :: Type -> IO (Maybe [Type])
--- parseHeaders ty = do
---   logStep $ "parsePromotedList: ty = " ++ showSDocUnsafe (ppr ty)
-
---   case splitTyConApp_maybe ty of
-
---     -- 1. Promoted CONS:  x ': xs
---     -- New GHC representation includes a KIND argument first:
---     --
---     --   TyConApp ":" [ kind , head , tail ]
---     --
---     Just (tc, [_, x, xs])
---       | getOccString (tyConName tc) == ":" -> do
---             logStep "Matched promoted CONS (with kind arg)"
---             rest <- parseHeaders xs
---             case rest of
---               Just rs -> pure (Just (x : rs))
---               Nothing -> pure Nothing
-
---     -- 2. Promoted NIL: '[]  
---     Just (tc, [kind])
---       | getOccString (tyConName tc) == "[]" -> do
---             logStep "Matched promoted NIL (with kind arg)"
---             pure (Just [])
-
---     -- 3. Sugared list: '[a,b,c]
---     --
---     -- GHC prints: TyConApp "[]" [k, a, b, c]
---     --
---     Just (tc, (_kind : elems))
---       | getOccString (tyConName tc) == "[]" -> do
---             logStep "Matched promoted list sugar '[a,b,c]"
---             pure (Just elems)
-
---     _ -> do
---       logStep "Not a promoted list constructor"
---       pure Nothing
-
 parseHeaders :: Type -> Maybe [Type]
 parseHeaders = go
   where
@@ -359,6 +317,21 @@ parseHeaders = go
       | occ tc == "[]" = Just []
     go _               = Nothing
     occ = getOccString . tyConName
+
+parseResponseType :: Type -> IO ([Type], Type)
+parseResponseType responseType = do
+    case splitTyConApp_maybe responseType of
+        Nothing -> pure $ ([], responseType)
+        Just (tyCon', args') -> do
+            let tyConName' = getOccString (tyConName tyCon')
+            case tyConName' of
+                "Headers" -> 
+                    case args' of
+                        [respHeaders, responseBodyType] -> do
+                            let hd = parseHeaders respHeaders
+                            pure $ (fromMaybe [] hd, responseBodyType)
+                        _ -> pure $ ([], responseType)
+                _ -> pure $ ([], responseType)
 
 parseApiType :: Type -> IO (Maybe ApiComponent)
 parseApiType ty = do
@@ -410,46 +383,12 @@ parseApiType ty = do
                     (respHeaders, respBody) <- 
                         case args of
                             [_,_,_,_,responseType] -> do
-                                case splitTyConApp_maybe responseType of
-                                    Nothing -> pure $ ([], showSDocUnsafe $ ppr responseType)
-                                    Just (tyCon1', args1') -> do
-                                        let tyConName1' = getOccString (tyConName tyCon1')
-                                        case tyConName1' of
-                                            "Headers" -> 
-                                                case args1' of
-                                                    [respHeaders, responseBodyType] -> do
-                                                        let hd = parseHeaders respHeaders
-                                                        logStep $ "RAW TYPE = " ++ showSDocUnsafe (ppr respHeaders)
-                                                        case splitTyConApp_maybe respHeaders of
-                                                            Nothing -> 
-                                                                logStep "splitTyConApp_maybe: Nothing"
-
-                                                            Just (tc11, args11) -> do
-                                                                let occ = getOccString (tyConName tc11)
-
-                                                                -- extract module name correctly
-                                                                let m      = nameModule (tyConName tc11)   -- Module
-                                                                let modNm  = moduleName m                -- ModuleName
-                                                                let modStr = moduleNameString modNm      -- String
-
-                                                                logStep $ "tyConName = " ++ occ
-                                                                logStep $ "module    = " ++ modStr
-                                                                logStep $ "args      = " ++ show (map (showSDocUnsafe . ppr) args11)
-                                                        -- let hd = parsePromotedList respHeaders
-                                                        let headerList = 
-                                                                case hd of
-                                                                    Just hl -> map (showSDocUnsafe . ppr) hl
-                                                                    Nothing -> []
-                                                        DBS.appendFile ("logs.api-spec-log.json") ( TE.encodeUtf8 (T.pack (show $ length headerList)))
-                                                        DBS.appendFile ("logs.api-spec-log.json") ( TE.encodeUtf8 (T.intercalate ";" (map T.pack headerList)))
-                                                        DBS.appendFile ("logs.api-spec-log.json") ( TE.encodeUtf8 $ T.pack $ showSDocUnsafe $ ppr respHeaders)
-                                                        pure $ (headerList, showSDocUnsafe $ ppr responseBodyType)
-                                                    _ -> pure $ ([], showSDocUnsafe $ ppr responseType)
-                                            _ -> pure $ ([], showSDocUnsafe $ ppr responseType)
-                            respType -> pure $ ([], showSDocUnsafe $ ppr respType)
+                                (respHeaderType, respBodyType) <- parseResponseType responseType
+                                pure $ (map (showSDocUnsafe . ppr) respHeaderType, showSDocUnsafe $ ppr respBodyType)
+                            other -> pure $ ([], showSDocUnsafe $ ppr other)
                     res <- mapM (\x -> pure $ (showSDocUnsafe $ ppr x)) args
                     case res of
-                        ["StdMethod",method,statusCode,encodeType,responseTypeName] -> pure $ Just $ Verb method statusCode (Just encodeType) (Just $ respBody) respHeaders
+                        ["StdMethod",method,statusCode,encodeType,_] -> pure $ Just $ Verb method statusCode (Just encodeType) (Just $ respBody) respHeaders
                         _ -> pure Nothing
                 "ReqBody'" -> do
                     res <- mapM (\x -> pure $ (showSDocUnsafe $ ppr x)) args

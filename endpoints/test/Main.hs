@@ -51,7 +51,6 @@ type ProductsAPI =
   :<|> Capture "productId" Int :> ReqBody '[JSON] Product :> Put '[JSON] Product
   :<|> Capture "productId" Int :> Delete '[JSON] NoContent
   :<|> "search" :> QueryParam "query" Text :> Header "batchSize" Int :> Get '[JSON] (Headers [XResponseIdHeader, XJpApiTag]  [Product])
-  :<|>"dontsearch" :> QueryParam "query" Text :> Header "batchSize" Int :> Get '[JSON] (Headers '[XResponseIdHeader, XJpApiTag]  [Product])
 
 -- The main API type that your plugin will analyze
 type EulerAPI = "v1" :> SampleAPI
